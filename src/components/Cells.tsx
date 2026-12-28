@@ -36,13 +36,12 @@ interface DataCellProps {
   /** Custom placeholder rendered in deferred cells during scroll. */
   loadingCell?: ReactNode;
   active?: boolean;
+  focusable?: boolean;
   selected?: boolean;
-  editing?: boolean;
-  editValue?: string | undefined;
   valueOverride?: unknown;
+  indent?: number;
   onFocusCell?: (rowIndex: number, colIndex: number) => void;
-  onStartEditing?: (rowIndex: number, colIndex: number) => void;
-  onEditValueChange?: (value: string) => void;
+  onActivateCell?: (rowIndex: number, colIndex: number) => void;
   ariaHidden?: boolean;
 }
 
@@ -58,10 +57,10 @@ function dataCellEqual(
     prev.pinned === next.pinned &&
     prev.isScrolling === next.isScrolling &&
     prev.active === next.active &&
+    prev.focusable === next.focusable &&
     prev.selected === next.selected &&
-    prev.editing === next.editing &&
-    prev.editValue === next.editValue &&
     prev.valueOverride === next.valueOverride &&
+    prev.indent === next.indent &&
     prev.ariaHidden === next.ariaHidden &&
     prev.style.left === next.style.left &&
     prev.style.top === next.style.top &&
@@ -99,13 +98,12 @@ export const DataCell = memo(function DataCell({
   isScrolling = false,
   loadingCell,
   active = false,
+  focusable = active,
   selected = false,
-  editing = false,
-  editValue = "",
   valueOverride,
+  indent = 0,
   onFocusCell,
-  onStartEditing,
-  onEditValueChange,
+  onActivateCell,
   ariaHidden = false,
 }: DataCellProps) {
   const { styles, classNames } = useGridContext();
@@ -119,9 +117,11 @@ export const DataCell = memo(function DataCell({
         aria-hidden={ariaHidden || undefined}
         aria-colindex={colIndex + 1}
         aria-selected={selected}
-        tabIndex={!ariaHidden && active ? 0 : -1}
+        tabIndex={!ariaHidden && focusable ? 0 : -1}
         data-grid-cell={ariaHidden ? undefined : `${rowIndex}:${colIndex}`}
-        onFocus={() => onFocusCell?.(rowIndex, colIndex)}
+        onFocus={(e) => {
+          if (e.target === e.currentTarget) onFocusCell?.(rowIndex, colIndex);
+        }}
         style={{
           ...style,
           position: "absolute",
@@ -129,6 +129,7 @@ export const DataCell = memo(function DataCell({
           alignItems: "center",
           justifyContent: "center",
           padding: "0 10px",
+          paddingLeft: 10 + indent,
           boxSizing: "border-box",
           overflow: "hidden",
           outline: active ? "2px solid var(--vg-accent)" : "none",
@@ -175,19 +176,21 @@ export const DataCell = memo(function DataCell({
       aria-hidden={ariaHidden || undefined}
       aria-colindex={colIndex + 1}
       aria-selected={selected}
-      tabIndex={!ariaHidden && active ? 0 : -1}
+      tabIndex={!ariaHidden && focusable ? 0 : -1}
       data-grid-cell={ariaHidden ? undefined : `${rowIndex}:${colIndex}`}
       className={
         [classNames.cell, pinned ? classNames.pinnedCell : undefined]
           .filter(Boolean)
           .join(" ") || undefined
       }
-      onFocus={() => onFocusCell?.(rowIndex, colIndex)}
+      onFocus={(e) => {
+        if (e.target === e.currentTarget) onFocusCell?.(rowIndex, colIndex);
+      }}
       onClick={(e) => {
         onFocusCell?.(rowIndex, colIndex);
         e.currentTarget.focus({ preventScroll: true });
       }}
-      onDoubleClick={() => onStartEditing?.(rowIndex, colIndex)}
+      onDoubleClick={() => onActivateCell?.(rowIndex, colIndex)}
       style={{
         ...style,
         position: "absolute",
@@ -195,6 +198,7 @@ export const DataCell = memo(function DataCell({
         alignItems: "center",
         justifyContent,
         padding: "0 10px",
+        paddingLeft: 10 + indent,
         fontSize: "var(--vg-font-size)",
         color: "var(--vg-text)",
         borderRight: "1px solid var(--vg-border)",
@@ -204,33 +208,16 @@ export const DataCell = memo(function DataCell({
         textOverflow: "ellipsis",
         outline: active ? "2px solid var(--vg-accent)" : "none",
         outlineOffset: -2,
-        zIndex: active ? Math.max(Number(style.zIndex ?? 0), 7) : style.zIndex,
+        zIndex: active
+          ? pinned
+            ? Math.max(Number(style.zIndex ?? 0), 6)
+            : Math.min(Math.max(Number(style.zIndex ?? 0), 3), 4)
+          : style.zIndex,
         ...colCellStyle,
         ...cellOverrides,
       }}
     >
-      {editing ? (
-        <input
-          aria-label={`Edit ${column.label}`}
-          value={editValue}
-          onChange={(e) => onEditValueChange?.(e.target.value)}
-          style={{
-            width: "100%",
-            height: "calc(100% - 6px)",
-            border: "1px solid var(--vg-accent)",
-            borderRadius: 3,
-            padding: "0 6px",
-            boxSizing: "border-box",
-            font: "inherit",
-            color: "var(--vg-text)",
-            background: "var(--vg-bg)",
-            outline: "none",
-          }}
-          autoFocus
-        />
-      ) : (
-        content
-      )}
+      {content}
     </div>
   );
 }, dataCellEqual);
@@ -241,22 +228,46 @@ export const DataCell = memo(function DataCell({
 
 interface GroupHeaderCellProps {
   group: GroupColumnDef;
+  colStartIndex: number;
+  colEndIndex: number;
   left: number;
   width: number;
   height: number;
+  active?: boolean;
+  focusable?: boolean;
+  onFocusGroupHeader?: (
+    groupId: string,
+    colStartIndex: number,
+    colEndIndex: number,
+  ) => void;
 }
 
 export const GroupHeaderCell = memo(function GroupHeaderCell({
   group,
+  colStartIndex,
+  colEndIndex,
   left,
   width,
   height,
+  active = false,
+  focusable = active,
+  onFocusGroupHeader,
 }: GroupHeaderCellProps) {
   const { classNames, styles } = useGridContext();
 
   return (
     <div
+      role="columnheader"
       className={classNames.groupRow || undefined}
+      data-grid-group-header={group.id}
+      data-col-start-index={colStartIndex}
+      data-col-end-index={colEndIndex}
+      tabIndex={focusable ? 0 : -1}
+      onFocus={(e) => {
+        if (e.target === e.currentTarget) {
+          onFocusGroupHeader?.(group.id, colStartIndex, colEndIndex);
+        }
+      }}
       style={{
         position: "absolute",
         left,
@@ -277,6 +288,8 @@ export const GroupHeaderCell = memo(function GroupHeaderCell({
         whiteSpace: "nowrap",
         textOverflow: "ellipsis",
         boxSizing: "border-box",
+        outline: active ? "2px solid var(--vg-accent)" : "none",
+        outlineOffset: -2,
         ...group.headerStyle,
         ...styles.groupRow,
       }}

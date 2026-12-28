@@ -23,13 +23,23 @@ import React, {
 } from "react";
 import { useGridEngine } from "../core/useGridEngine";
 import {
+  buildGroupedRows,
+  deriveGroupByFromColumnDefs,
+  flattenVisibleGroupedRows,
+} from "../core/rowGrouping";
+import {
   computeVRows,
   calcColWindow,
   buildColumnOffsets,
 } from "../hooks/useVirtualizer";
 import { useColumnResize } from "../hooks/useColumnResize";
 import { useColumnDrag } from "../hooks/useColumnDrag";
-import { useGridKeyboard, type FocusedCell } from "../hooks/useGridKeyboard";
+import {
+  useGridKeyboard,
+  type FocusedCell,
+  type FocusTarget,
+} from "../hooks/useGridKeyboard";
+import { findFocusableInGrid } from "../hooks/keyboardUtils";
 import { GridContextProvider } from "../core/GridContext";
 import { resolveTokens, tokensToStyle } from "../core/themes";
 import { HeaderCell } from "./HeaderCell";
@@ -44,6 +54,8 @@ import type {
   GridTexts,
   GridStyles,
   GridClassNames,
+  GroupRow,
+  LeafRow,
   VirtualRowWindow,
 } from "../types";
 
@@ -139,8 +151,9 @@ function LatticeGridInner<TData = unknown>({
   onColumnReorder,
   onRowsDelete,
   onRowInsert,
-  onCellEdit,
   sortMode = "client",
+  groupBy,
+  onGroupingChange,
   ariaLabel = "Data grid",
   className,
   style,
@@ -160,8 +173,15 @@ function LatticeGridInner<TData = unknown>({
   const styles = stylesProp ?? EMPTY_STYLES;
   const classNames = classNamesProp ?? EMPTY_CLASSNAMES;
 
+  const derivedGroupBy = useMemo(
+    () => deriveGroupByFromColumnDefs(columns),
+    [columns],
+  );
+  const effectiveGroupBy = groupBy ?? derivedGroupBy;
+  const derivedGroupByKey = JSON.stringify(derivedGroupBy);
+
   // ── Engine ───────────────────────────────────────────────────────────────────
-  const engine = useGridEngine<TData>(columns);
+  const engine = useGridEngine<TData>(columns, effectiveGroupBy);
   const {
     pinnedLeftColumns,
     pinnedRightColumns,
@@ -169,6 +189,7 @@ function LatticeGridInner<TData = unknown>({
     pinnedLeftWidth,
     pinnedRightWidth,
     sortState,
+    rowGroupingState,
     groups,
     hasGroups,
     visibleColumns,
@@ -176,7 +197,33 @@ function LatticeGridInner<TData = unknown>({
     resizeColumn,
     moveColumnBefore,
     moveColumnToEnd,
+    setGroupingColumns,
+    toggleGroup,
   } = engine;
+
+  const prevDerivedGroupByKeyRef = useRef(derivedGroupByKey);
+  useEffect(() => {
+    if (groupBy) return;
+    if (derivedGroupByKey === prevDerivedGroupByKeyRef.current) return;
+    prevDerivedGroupByKeyRef.current = derivedGroupByKey;
+    setGroupingColumns(derivedGroupBy);
+  }, [derivedGroupBy, derivedGroupByKey, groupBy, setGroupingColumns]);
+
+  useEffect(() => {
+    if (!groupBy) return;
+    if (JSON.stringify(groupBy) === JSON.stringify(rowGroupingState.groupBy)) {
+      return;
+    }
+    setGroupingColumns(groupBy);
+  }, [groupBy, rowGroupingState.groupBy, setGroupingColumns]);
+
+  const prevGroupByKeyRef = useRef(JSON.stringify(rowGroupingState.groupBy));
+  useEffect(() => {
+    const key = JSON.stringify(rowGroupingState.groupBy);
+    if (key === prevGroupByKeyRef.current) return;
+    prevGroupByKeyRef.current = key;
+    onGroupingChange?.(rowGroupingState.groupBy);
+  }, [onGroupingChange, rowGroupingState.groupBy]);
 
   // ── Sort notification ────────────────────────────────────────────────────────
   const prevSortRef = useRef(sortState);
@@ -218,6 +265,27 @@ function LatticeGridInner<TData = unknown>({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data, sortMode, sortState.columnId, sortState.direction]);
 
+  const groupedRows = useMemo(
+    () =>
+      buildGroupedRows(
+        sortedData,
+        rowGroupingState.groupBy,
+        orderedColumns,
+        rowGroupingState.expandedGroupIds,
+      ),
+    [
+      sortedData,
+      rowGroupingState.groupBy,
+      rowGroupingState.expandedGroupIds,
+      orderedColumns,
+    ],
+  );
+
+  const visibleRows = useMemo(
+    () => flattenVisibleGroupedRows(groupedRows),
+    [groupedRows],
+  );
+
   // ── Column state change notification ────────────────────────────────────────
   // FIX1: Fires whenever columns are hidden/shown/pinned/resized/reordered.
   // Consumer saves this to their API; restore by passing initialColumnState.
@@ -257,6 +325,14 @@ function LatticeGridInner<TData = unknown>({
     [getRowId],
   );
 
+  const getLeafAtVisibleIndex = useCallback(
+    (rowIndex: number): LeafRow<TData> | null => {
+      const item = visibleRows[rowIndex];
+      return item?.type === "leaf" ? item : null;
+    },
+    [visibleRows],
+  );
+
   const handleRowClick = useCallback(
     (row: TData, rowIndex: number) => {
       if (features.rowSelection) {
@@ -278,6 +354,7 @@ function LatticeGridInner<TData = unknown>({
   );
 
   // ── Scroll ───────────────────────────────────────────────────────────────────
+  const gridRootRef = useRef<HTMLDivElement>(null);
   const scrollAreaRef = useRef<HTMLDivElement>(null);
   const scrollLeftRef = useRef(0);
   const scrollTopRef = useRef(0);
@@ -355,7 +432,7 @@ function LatticeGridInner<TData = unknown>({
     : 0;
   const contentH =
     totalHeaderHeight +
-    sortedData.length * rowHeight +
+    visibleRows.length * rowHeight +
     toolbarH +
     footerH +
     horizontalScrollbarGutter;
@@ -374,13 +451,13 @@ function LatticeGridInner<TData = unknown>({
   const recomputeVRows = useCallback(
     (st: number) => {
       vRowsRef.current = computeVRows(
-        sortedData.length,
+        visibleRows.length,
         rowHeight,
         st,
         Math.max(0, bodyWrapH - totalHeaderHeight),
       );
     },
-    [sortedData.length, rowHeight, bodyWrapH, totalHeaderHeight],
+    [visibleRows.length, rowHeight, bodyWrapH, totalHeaderHeight],
   );
 
   // ── Column window (synchronous ref) ──────────────────────────────────────────
@@ -537,26 +614,20 @@ function LatticeGridInner<TData = unknown>({
   );
 
   const [announcement, setAnnouncement] = useState("");
-  const [editingCell, setEditingCell] = useState<{
-    rowIndex: number;
-    colIndex: number;
-    initialValue: string;
-    value: string;
-  } | null>(null);
-  const [editedValues, setEditedValues] = useState<Map<string, string>>(
-    () => new Map(),
-  );
-  const [pendingFocus, setPendingFocus] = useState<FocusedCell | null>(null);
+
+  const visibleColIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    visibleColumns.forEach((col, index) => map.set(col.id, index));
+    return map;
+  }, [visibleColumns]);
 
   const getRawCellValue = useCallback(
     (row: TData, rowIndex: number, column: ResolvedColumn<TData>) => {
-      const key = `${getRowKey(row, rowIndex)}:${column.id}`;
-      if (editedValues.has(key)) return editedValues.get(key);
       return column.accessor
         ? column.accessor(row)
         : (row as Record<string, unknown>)[column.field ?? column.id];
     },
-    [editedValues, getRowKey],
+    [],
   );
 
   const scrollToCell = useCallback(
@@ -600,11 +671,65 @@ function LatticeGridInner<TData = unknown>({
     ],
   );
 
+  const scrollToColumn = useCallback(
+    (colIndex: number) => {
+      const el = scrollAreaRef.current;
+      if (!el) return;
+      const col = visibleColumns[colIndex];
+      if (!col || col.pinned) return;
+      const scIdx = scrollableColumns.findIndex((c) => c.id === col.id);
+      if (scIdx < 0) return;
+      const colLeft = pinnedLeftWidth + (offsets[scIdx] ?? 0);
+      const colRight = colLeft + col.width;
+      const viewportLeft = el.scrollLeft + pinnedLeftWidth;
+      const viewportRight = el.scrollLeft + bodyWrapW - pinnedRightWidth;
+      if (colLeft < viewportLeft) {
+        el.scrollLeft = Math.max(0, colLeft - pinnedLeftWidth);
+      } else if (colRight > viewportRight) {
+        el.scrollLeft = Math.max(0, colRight - bodyWrapW + pinnedRightWidth);
+      }
+      handleScroll();
+    },
+    [
+      bodyWrapW,
+      handleScroll,
+      offsets,
+      pinnedLeftWidth,
+      pinnedRightWidth,
+      scrollableColumns,
+      visibleColumns,
+    ],
+  );
+
+  const headerTargets = useMemo<FocusTarget[]>(() => {
+    const targets: FocusTarget[] = [];
+    if (hasGroups) {
+      for (const group of groups) {
+        const childIndexes = group.children
+          .map((child) => visibleColIndexById.get(child.id))
+          .filter((index): index is number => typeof index === "number")
+          .sort((a, b) => a - b);
+        if (childIndexes.length > 0) {
+          targets.push({
+            kind: "groupHeader",
+            groupId: group.id,
+            colStartIndex: childIndexes[0]!,
+            colEndIndex: childIndexes[childIndexes.length - 1]!,
+          });
+        }
+      }
+    }
+    for (let colIndex = 0; colIndex < visibleColumns.length; colIndex++) {
+      targets.push({ kind: "header", colIndex });
+    }
+    return targets;
+  }, [groups, hasGroups, visibleColIndexById, visibleColumns.length]);
+
   const selectRowByIndex = useCallback(
     (rowIndex: number, additive: boolean) => {
-      const row = sortedData[rowIndex];
-      if (!row || !features.rowSelection) return;
-      const key = getRowKey(row, rowIndex);
+      const leaf = getLeafAtVisibleIndex(rowIndex);
+      if (!leaf || !features.rowSelection) return;
+      const key = getRowKey(leaf.row, leaf.rowIndex);
       setSelectedRowKeys((prev) => {
         const next = additive ? new Set(prev) : new Set<string>();
         if (next.has(key) && additive) {
@@ -618,7 +743,7 @@ function LatticeGridInner<TData = unknown>({
       });
       selectionAnchorRef.current = rowIndex;
     },
-    [features.rowSelection, getRowKey, sortedData],
+    [features.rowSelection, getLeafAtVisibleIndex, getRowKey],
   );
 
   const selectRangeByIndex = useCallback(
@@ -626,101 +751,63 @@ function LatticeGridInner<TData = unknown>({
       if (!features.rowSelection) return;
       const anchor = selectionAnchorRef.current ?? fromRowIndex;
       const lo = Math.max(0, Math.min(anchor, toRowIndex));
-      const hi = Math.min(sortedData.length - 1, Math.max(anchor, toRowIndex));
+      const hi = Math.min(visibleRows.length - 1, Math.max(anchor, toRowIndex));
       setSelectedRowKeys((prev) => {
         const next = new Set(prev);
         for (let ri = lo; ri <= hi; ri++) {
-          const row = sortedData[ri];
-          if (row) next.add(getRowKey(row, ri));
+          const leaf = getLeafAtVisibleIndex(ri);
+          if (leaf) next.add(getRowKey(leaf.row, leaf.rowIndex));
         }
         return next;
       });
       setAnnouncement(`Rows ${lo + 1} through ${hi + 1} selected`);
     },
-    [features.rowSelection, getRowKey, sortedData],
+    [features.rowSelection, getLeafAtVisibleIndex, getRowKey, visibleRows.length],
   );
 
   const selectAllRows = useCallback(() => {
     if (!features.rowSelection) return;
     setSelectedRowKeys(
-      new Set(sortedData.map((row, ri) => getRowKey(row, ri))),
+      new Set(
+        visibleRows.flatMap((item) =>
+          item.type === "leaf" ? [getRowKey(item.row, item.rowIndex)] : [],
+        ),
+      ),
     );
-    setAnnouncement(`All ${sortedData.length} rows selected`);
-  }, [features.rowSelection, getRowKey, sortedData]);
+    const leafCount = visibleRows.filter((item) => item.type === "leaf").length;
+    setAnnouncement(`All ${leafCount} rows selected`);
+  }, [features.rowSelection, getRowKey, visibleRows]);
 
-  const startEditing = useCallback(
-    (cell: FocusedCell) => {
-      const row = sortedData[cell.rowIndex];
-      const column = visibleColumns[cell.colIndex];
-      if (!row || !column || !column.editable) return;
-      const raw = getRawCellValue(row, cell.rowIndex, column);
-      const value = raw == null ? "" : String(raw);
-      setEditingCell({ ...cell, initialValue: value, value });
-      setAnnouncement("Editing started");
-    },
-    [getRawCellValue, sortedData, visibleColumns],
-  );
-
-  const moveToEditableCell = useCallback(
-    (from: FocusedCell, direction: 1 | -1): FocusedCell | null => {
-      let rowIndex = from.rowIndex;
-      let colIndex = from.colIndex + direction;
-      while (rowIndex >= 0 && rowIndex < sortedData.length) {
-        while (colIndex >= 0 && colIndex < visibleColumns.length) {
-          if (visibleColumns[colIndex]?.editable) return { rowIndex, colIndex };
-          colIndex += direction;
-        }
-        rowIndex += direction;
-        colIndex = direction > 0 ? 0 : visibleColumns.length - 1;
-      }
-      return null;
-    },
-    [sortedData.length, visibleColumns],
-  );
-
-  const commitEditing = useCallback(
-    (move?: "next" | "previous") => {
-      if (!editingCell) return;
-      const row = sortedData[editingCell.rowIndex];
-      const column = visibleColumns[editingCell.colIndex];
-      if (row && column) {
-        const key = `${getRowKey(row, editingCell.rowIndex)}:${column.id}`;
-        setEditedValues((prev) => new Map(prev).set(key, editingCell.value));
-        onCellEdit?.(row, editingCell.rowIndex, column, editingCell.value);
-      }
-      setEditingCell(null);
-      setAnnouncement("Editing completed");
-      if (move) {
-        const next = moveToEditableCell(
-          editingCell,
-          move === "next" ? 1 : -1,
-        );
-        if (next) setPendingFocus(next);
-      }
-    },
-    [
-      editingCell,
-      getRowKey,
-      moveToEditableCell,
-      onCellEdit,
-      sortedData,
-      visibleColumns,
-    ],
-  );
-
-  const cancelEditing = useCallback(() => {
-    setEditingCell(null);
-    setAnnouncement("Editing cancelled");
+  const activateRenderedCell = useCallback((cell: FocusedCell) => {
+    const cellEl = scrollAreaRef.current?.querySelector<HTMLElement>(
+      `[data-grid-cell="${cell.rowIndex}:${cell.colIndex}"]`,
+    );
+    const target = cellEl?.querySelector<HTMLElement>(
+      'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), a[href], [contenteditable="true"], [tabindex]:not([tabindex="-1"]), [role="button"], [role="textbox"], [role="checkbox"], [role="combobox"], [role="switch"], [role="spinbutton"]',
+    );
+    if (!target) return;
+    try {
+      target.focus({ preventScroll: true });
+    } catch {
+      target.focus();
+    }
+    if (
+      target.matches(
+        'button:not([disabled]), a[href], [role="button"], [role="checkbox"], [role="switch"]',
+      )
+    ) {
+      target.click();
+    }
   }, []);
 
   const deleteSelectedRows = useCallback(() => {
     if (selectedRowKeys.size === 0) return;
     const rows: TData[] = [];
     const rowIndexes: number[] = [];
-    sortedData.forEach((row, ri) => {
-      if (selectedRowKeys.has(getRowKey(row, ri))) {
-        rows.push(row);
-        rowIndexes.push(ri);
+    visibleRows.forEach((item) => {
+      if (item.type === "leaf" && selectedRowKeys.has(getRowKey(item.row, item.rowIndex))) {
+        rows.push(item.row);
+        rowIndexes.push(item.rowIndex);
       }
     });
     if (rows.length === 0) return;
@@ -731,7 +818,7 @@ function LatticeGridInner<TData = unknown>({
     onRowsDelete?.(rows, rowIndexes);
     setSelectedRowKeys(new Set());
     setAnnouncement(`${rows.length} selected row(s) deleted`);
-  }, [getRowKey, onRowsDelete, selectedRowKeys, sortedData]);
+  }, [getRowKey, onRowsDelete, selectedRowKeys, visibleRows]);
 
   const reorderColumnByKeyboard = useCallback(
     (colIndex: number, direction: -1 | 1): number => {
@@ -765,19 +852,29 @@ function LatticeGridInner<TData = unknown>({
   );
 
   const keyboard = useGridKeyboard({
-    rowCount: sortedData.length,
+    rowCount: visibleRows.length,
     colCount: visibleColumns.length,
     visibleRowCount,
-    isEditing: editingCell !== null,
-    isEditableCell: (cell) => visibleColumns[cell.colIndex]?.editable ?? false,
+    headerTargets,
+    getRowGroup: (rowIndex) => {
+      const item = visibleRows[rowIndex];
+      return item?.type === "group"
+        ? { id: item.id, expanded: item.expanded }
+        : null;
+    },
     onFocusCell: scrollToCell,
+    onFocusHeader: scrollToColumn,
     onSelectRow: selectRowByIndex,
     onToggleRow: (rowIndex) => selectRowByIndex(rowIndex, true),
     onSelectRange: selectRangeByIndex,
     onSelectAll: selectAllRows,
-    onStartEditing: startEditing,
-    onCommitEditing: commitEditing,
-    onCancelEditing: cancelEditing,
+    onActivateCell: activateRenderedCell,
+    onToggleGroup: toggleGroup,
+    onToggleHeaderSort: (colIndex) => {
+      const col = visibleColumns[colIndex];
+      if (!col || !features.sort || !col.sortable) return;
+      engine.toggleSort(col.id);
+    },
     onDeleteRows: deleteSelectedRows,
     onInsertRow: () => {
       onRowInsert?.();
@@ -793,23 +890,42 @@ function LatticeGridInner<TData = unknown>({
     onReorderColumn: reorderColumnByKeyboard,
   });
 
-  useEffect(() => {
-    if (!pendingFocus) return;
-    keyboard.moveFocus(pendingFocus);
-    setPendingFocus(null);
-  }, [keyboard, pendingFocus]);
-
   React.useLayoutEffect(() => {
-    const cell = keyboard.focusedCell;
-    if (!cell) return;
+    const target = keyboard.focusedTarget;
+    if (!target) return;
     const activeElement = document.activeElement;
-    if (!activeElement || !scrollAreaRef.current?.contains(activeElement)) {
+    if (!activeElement || !gridRootRef.current?.contains(activeElement)) {
       return;
     }
-    const el = scrollAreaRef.current?.querySelector<HTMLElement>(
-      `[data-grid-cell="${cell.rowIndex}:${cell.colIndex}"]`,
-    );
-    el?.focus({ preventScroll: true });
+    if (
+      activeElement instanceof HTMLElement &&
+      activeElement !== gridRootRef.current &&
+      activeElement.getAttribute("role") !== "gridcell" &&
+      activeElement.getAttribute("role") !== "columnheader"
+    ) {
+      return;
+    }
+    const root = gridRootRef.current;
+    const el =
+      target.kind === "groupHeader"
+        ? Array.from(
+            root.querySelectorAll<HTMLElement>("[data-grid-group-header]"),
+          ).find(
+            (candidate) =>
+              candidate.dataset.gridGroupHeader === target.groupId &&
+              candidate.getAttribute("aria-hidden") !== "true",
+          )
+        : findFocusableInGrid(
+            root,
+            target.kind === "cell"
+              ? `[data-grid-cell="${target.rowIndex}:${target.colIndex}"]`
+              : `[data-grid-header-cell="${target.colIndex}"]`,
+          );
+    try {
+      el?.focus({ preventScroll: true });
+    } catch {
+      el?.focus();
+    }
   });
 
   // ── Ungrouped scrollable → rowspan=2 ─────────────────────────────────────────
@@ -819,12 +935,6 @@ function LatticeGridInner<TData = unknown>({
       scrollableColumns.filter((c) => !inGroup.has(c.id)).map((c) => c.id),
     );
   }, [groups, scrollableColumns]);
-
-  const visibleColIndexById = useMemo(() => {
-    const map = new Map<string, number>();
-    visibleColumns.forEach((col, index) => map.set(col.id, index));
-    return map;
-  }, [visibleColumns]);
 
   // ── Hooks ─────────────────────────────────────────────────────────────────────
   const orderedColumnsRef = useRef(engine.orderedColumns);
@@ -1002,6 +1112,39 @@ function LatticeGridInner<TData = unknown>({
   //  SCROLLABLE HEADER
   // ═══════════════════════════════════════════════════════════════════════════
 
+  const headerKeyboardProps = (column: ResolvedColumn<TData>) => {
+    const colIndex = visibleColIndexById.get(column.id) ?? 0;
+    return {
+      colIndex,
+      active: keyboard.isHeaderFocused(colIndex),
+      focusable: keyboard.isHeaderFocused(colIndex),
+      onFocusHeader: (nextColIndex: number) =>
+        keyboard.setFocusedTarget({ kind: "header", colIndex: nextColIndex }),
+    };
+  };
+
+  const groupHeaderKeyboardProps = (
+    groupId: string,
+    colStartIndex: number,
+    colEndIndex: number,
+  ) => ({
+    colStartIndex,
+    colEndIndex,
+    active: keyboard.isGroupHeaderFocused(groupId),
+    focusable: keyboard.isGroupHeaderFocused(groupId),
+    onFocusGroupHeader: (
+      nextGroupId: string,
+      nextColStartIndex: number,
+      nextColEndIndex: number,
+    ) =>
+      keyboard.setFocusedTarget({
+        kind: "groupHeader",
+        groupId: nextGroupId,
+        colStartIndex: nextColStartIndex,
+        colEndIndex: nextColEndIndex,
+      }),
+  });
+
   const renderScrollableGroupRow = (): React.ReactNode => {
     const cells: React.ReactNode[] = [];
     const rendered = new Set<string>();
@@ -1014,6 +1157,7 @@ function LatticeGridInner<TData = unknown>({
           <HeaderCell
             key={`hspan-${col.id}`}
             column={col}
+            {...headerKeyboardProps(col)}
             style={{
               position: "absolute",
               left,
@@ -1037,10 +1181,19 @@ function LatticeGridInner<TData = unknown>({
       const firstIdx = scrollableColumns.findIndex(
         (c) => c.id === grpLeaves[0]?.id,
       );
+      const groupLeafIndexes = grpLeaves
+        .map((leaf) => visibleColIndexById.get(leaf.id))
+        .filter((index): index is number => typeof index === "number")
+        .sort((a, b) => a - b);
       cells.push(
         <GroupHeaderCell
           key={`grp-${grp.id}`}
           group={grp}
+          {...groupHeaderKeyboardProps(
+            grp.id,
+            groupLeafIndexes[0] ?? 0,
+            groupLeafIndexes[groupLeafIndexes.length - 1] ?? 0,
+          )}
           left={pinnedLeftWidth + (offsets[firstIdx] ?? 0)}
           width={grpWidth}
           height={groupHeaderHeight}
@@ -1071,6 +1224,7 @@ function LatticeGridInner<TData = unknown>({
         <HeaderCell
           key={`lh-${col.id}`}
           column={col}
+          {...headerKeyboardProps(col)}
           isFirst={isFirstInGroup}
           isLast={isLast}
           style={{
@@ -1100,6 +1254,7 @@ function LatticeGridInner<TData = unknown>({
         <HeaderCell
           key={`fh-${col.id}`}
           column={col}
+          {...headerKeyboardProps(col)}
           isFirst={pos === 0}
           isLast={pos === indices.length - 1}
           style={{
@@ -1120,16 +1275,138 @@ function LatticeGridInner<TData = unknown>({
   //  SCROLLABLE DATA ROW
   // ═══════════════════════════════════════════════════════════════════════════
 
-  const renderScrollableRow = (rowIndex: number): React.ReactNode => {
-    const row = sortedData[rowIndex];
-    if (!row) return null;
+  const renderGroupRow = (
+    group: GroupRow<TData>,
+    rowIndex: number,
+  ): React.ReactNode => {
     const top = totalHeaderHeight + rowIndex * rowHeight;
-    const bg = rowBg(row, rowIndex);
-    const pinnedBg = pinnedRowBg(row, rowIndex);
-    const isSel = isRowSelected(row, rowIndex);
+    const bg = "var(--vg-bg-row-alt)";
+    const labelColumn =
+      orderedColumns.find((column) => column.id === group.groupingColumnId)
+        ?.label ?? group.groupingColumnId;
+    const left = pinnedLeftWidth;
+    const groupWidth = Math.max(
+      0,
+      canvasW - pinnedLeftWidth - pinnedRightWidth,
+    );
+    const isActive =
+      keyboard.focusedCell?.rowIndex === rowIndex &&
+      keyboard.focusedCell.colIndex === 0;
+    const isFocusable =
+      isActive || (!keyboard.focusedTarget && rowIndex === 0);
+
+    return (
+      <div
+        key={group.id}
+        role="row"
+        aria-rowindex={rowIndex + 1}
+        aria-expanded={group.expanded}
+        className={[classNames.row, classNames.groupRow]
+          .filter(Boolean)
+          .join(" ") || undefined}
+        style={{
+          position: "absolute",
+          top,
+          left: 0,
+          width: canvasW,
+          height: rowHeight,
+          background: bg,
+          display: "flex",
+          borderBottom: "1px solid var(--vg-border)",
+          boxSizing: "border-box",
+          color: "var(--vg-text)",
+          fontWeight: 700,
+          ...styles.row,
+          ...styles.groupRow,
+        }}
+      >
+        <div
+          role="gridcell"
+          aria-colindex={1}
+          data-grid-cell={`${rowIndex}:0`}
+          tabIndex={isFocusable ? 0 : -1}
+          onFocus={(e) => {
+            if (e.target === e.currentTarget) {
+              keyboard.setFocusedCell({ rowIndex, colIndex: 0 });
+            }
+          }}
+          onClick={() => toggleGroup(group.id)}
+          onDoubleClick={() => toggleGroup(group.id)}
+          style={{
+            position: "absolute",
+            left,
+            top: 0,
+            width: groupWidth,
+            height: rowHeight,
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            paddingLeft: 10 + group.depth * 18,
+            paddingRight: 10,
+            boxSizing: "border-box",
+            borderRight: "1px solid var(--vg-border)",
+            overflow: "hidden",
+            whiteSpace: "nowrap",
+            textOverflow: "ellipsis",
+            cursor: "pointer",
+            outline: isActive ? "2px solid var(--vg-accent)" : "none",
+            outlineOffset: -2,
+          }}
+        >
+          <button
+            type="button"
+            aria-label={`${group.expanded ? "Collapse" : "Expand"} ${String(
+              group.groupingValue,
+            )}`}
+            aria-expanded={group.expanded}
+            onClick={(event) => {
+              event.stopPropagation();
+              toggleGroup(group.id);
+            }}
+            style={{
+              width: 22,
+              height: 22,
+              flex: "0 0 auto",
+              border: "1px solid var(--vg-border)",
+              borderRadius: 4,
+              background: "var(--vg-bg)",
+              color: "var(--vg-text)",
+              cursor: "pointer",
+              lineHeight: "18px",
+              padding: 0,
+            }}
+          >
+            {group.expanded ? "−" : "+"}
+          </button>
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+            {labelColumn}: {String(group.groupingValue)}
+          </span>
+          <span
+            style={{
+              color: "var(--vg-text-muted)",
+              fontWeight: 600,
+              flex: "0 0 auto",
+            }}
+          >
+            ({group.leafRowCount})
+          </span>
+        </div>
+      </div>
+    );
+  };
+
+  const renderScrollableRow = (rowIndex: number): React.ReactNode => {
+    const item = visibleRows[rowIndex];
+    if (!item) return null;
+    if (item.type === "group") return renderGroupRow(item, rowIndex);
+    const row = item.row;
+    const top = totalHeaderHeight + rowIndex * rowHeight;
+    const bg = rowBg(row, item.rowIndex);
+    const pinnedBg = pinnedRowBg(row, item.rowIndex);
+    const isSel = isRowSelected(row, item.rowIndex);
     const rowKey = getRowId
-      ? String(getRowId(row, rowIndex))
-      : String(rowIndex);
+      ? String(getRowId(row, item.rowIndex))
+      : String(item.rowIndex);
 
     // ── Scrollable cells (absolutely positioned inside the row) ──────────────
     const cells: React.ReactNode[] = [];
@@ -1140,8 +1417,9 @@ function LatticeGridInner<TData = unknown>({
       const isActive =
         keyboard.focusedCell?.rowIndex === rowIndex &&
         keyboard.focusedCell.colIndex === colIndex;
-      const isEditing =
-        editingCell?.rowIndex === rowIndex && editingCell.colIndex === colIndex;
+      const isFocusable =
+        isActive ||
+        (!keyboard.focusedTarget && rowIndex === 0 && colIndex === 0);
       cells.push(
         <DataCell
           key={`ds-${col.id}`}
@@ -1149,15 +1427,14 @@ function LatticeGridInner<TData = unknown>({
           row={row}
           rowIndex={rowIndex}
           colIndex={colIndex}
-          valueOverride={getRawCellValue(row, rowIndex, col)}
+          valueOverride={getRawCellValue(row, item.rowIndex, col)}
           active={isActive}
+          focusable={isFocusable}
           selected={isSel}
-          editing={isEditing}
-          editValue={isEditing ? editingCell.value : undefined}
+          indent={colIndex === 0 ? item.depth * 18 : 0}
           onFocusCell={(ri, ci) => keyboard.setFocusedCell({ rowIndex: ri, colIndex: ci })}
-          onStartEditing={(ri, ci) => startEditing({ rowIndex: ri, colIndex: ci })}
-          onEditValueChange={(value) =>
-            setEditingCell((prev) => (prev ? { ...prev, value } : prev))
+          onActivateCell={(ri, ci) =>
+            activateRenderedCell({ rowIndex: ri, colIndex: ci })
           }
           isScrolling={isScrolling}
           loadingCell={slots.loadingCell}
@@ -1189,9 +1466,9 @@ function LatticeGridInner<TData = unknown>({
             const isActive =
               keyboard.focusedCell?.rowIndex === rowIndex &&
               keyboard.focusedCell.colIndex === colIndex;
-            const isEditing =
-              editingCell?.rowIndex === rowIndex &&
-              editingCell.colIndex === colIndex;
+            const isFocusable =
+              isActive ||
+              (!keyboard.focusedTarget && rowIndex === 0 && colIndex === 0);
             return (
               <DataCell
                 key={`ps-l-${col.id}`}
@@ -1199,19 +1476,16 @@ function LatticeGridInner<TData = unknown>({
                 row={row}
                 rowIndex={rowIndex}
                 colIndex={colIndex}
-                valueOverride={getRawCellValue(row, rowIndex, col)}
+                valueOverride={getRawCellValue(row, item.rowIndex, col)}
                 active={isActive}
+                focusable={isFocusable}
                 selected={isSel}
-                editing={isEditing}
-                editValue={isEditing ? editingCell.value : undefined}
+                indent={colIndex === 0 ? item.depth * 18 : 0}
                 onFocusCell={(ri, ci) =>
                   keyboard.setFocusedCell({ rowIndex: ri, colIndex: ci })
                 }
-                onStartEditing={(ri, ci) =>
-                  startEditing({ rowIndex: ri, colIndex: ci })
-                }
-                onEditValueChange={(value) =>
-                  setEditingCell((prev) => (prev ? { ...prev, value } : prev))
+                onActivateCell={(ri, ci) =>
+                  activateRenderedCell({ rowIndex: ri, colIndex: ci })
                 }
                 pinned
                 isScrolling={isScrolling}
@@ -1240,9 +1514,9 @@ function LatticeGridInner<TData = unknown>({
             const isActive =
               keyboard.focusedCell?.rowIndex === rowIndex &&
               keyboard.focusedCell.colIndex === colIndex;
-            const isEditing =
-              editingCell?.rowIndex === rowIndex &&
-              editingCell.colIndex === colIndex;
+            const isFocusable =
+              isActive ||
+              (!keyboard.focusedTarget && rowIndex === 0 && colIndex === 0);
             return (
               <DataCell
                 key={`ps-r-${col.id}`}
@@ -1250,19 +1524,16 @@ function LatticeGridInner<TData = unknown>({
                 row={row}
                 rowIndex={rowIndex}
                 colIndex={colIndex}
-                valueOverride={getRawCellValue(row, rowIndex, col)}
+                valueOverride={getRawCellValue(row, item.rowIndex, col)}
                 active={isActive}
+                focusable={isFocusable}
                 selected={isSel}
-                editing={isEditing}
-                editValue={isEditing ? editingCell.value : undefined}
+                indent={colIndex === 0 ? item.depth * 18 : 0}
                 onFocusCell={(ri, ci) =>
                   keyboard.setFocusedCell({ rowIndex: ri, colIndex: ci })
                 }
-                onStartEditing={(ri, ci) =>
-                  startEditing({ rowIndex: ri, colIndex: ci })
-                }
-                onEditValueChange={(value) =>
-                  setEditingCell((prev) => (prev ? { ...prev, value } : prev))
+                onActivateCell={(ri, ci) =>
+                  activateRenderedCell({ rowIndex: ri, colIndex: ci })
                 }
                 pinned
                 isScrolling={isScrolling}
@@ -1286,7 +1557,7 @@ function LatticeGridInner<TData = unknown>({
         role="row"
         aria-rowindex={rowIndex + 1}
         aria-selected={isSel}
-        onClick={() => handleRowClick(row, rowIndex)}
+        onClick={() => handleRowClick(row, item.rowIndex)}
         className={
           [classNames.row, isSel ? classNames.rowSelected : undefined]
             .filter(Boolean)
@@ -1362,7 +1633,7 @@ function LatticeGridInner<TData = unknown>({
           </div>
         )}
         {cells}
-        {isSel && slots.rowSelectionIndicator?.(row, rowIndex)}
+        {isSel && slots.rowSelectionIndicator?.(row, item.rowIndex)}
       </div>
     );
   };
@@ -1377,10 +1648,13 @@ function LatticeGridInner<TData = unknown>({
     if (!frozenColDef) return null;
     const rows: React.ReactNode[] = [];
     for (let ri = vRows.startIndex; ri <= vRows.endIndex; ri++) {
-      const row = sortedData[ri];
-      if (!row) continue;
-      const rowKey = getRowId ? String(getRowId(row, ri)) : String(ri);
-      const isSel = isRowSelected(row, ri);
+      const item = visibleRows[ri];
+      if (!item || item.type === "group") continue;
+      const row = item.row;
+      const rowKey = getRowId
+        ? String(getRowId(row, item.rowIndex))
+        : String(item.rowIndex);
+      const isSel = isRowSelected(row, item.rowIndex);
       const frozenBg = isSel
         ? ((styles.rowSelected?.background as string | undefined) ??
           (styles.rowSelected?.backgroundColor as string | undefined) ??
@@ -1389,7 +1663,7 @@ function LatticeGridInner<TData = unknown>({
       rows.push(
         <div
           key={rowKey}
-          onClick={() => handleRowClick(row, ri)}
+          onClick={() => handleRowClick(row, item.rowIndex)}
           className={
             [classNames.row, isSel ? classNames.rowSelected : undefined]
               .filter(Boolean)
@@ -1421,7 +1695,13 @@ function LatticeGridInner<TData = unknown>({
             row={row}
             rowIndex={ri}
             colIndex={visibleColIndexById.get(frozenColDef.id) ?? 0}
+            valueOverride={getRawCellValue(row, item.rowIndex, frozenColDef)}
             selected={isSel}
+            indent={
+              (visibleColIndexById.get(frozenColDef.id) ?? 0) === 0
+                ? item.depth * 18
+                : 0
+            }
             ariaHidden
             pinned
             isScrolling={isScrolling}
@@ -1445,7 +1725,7 @@ function LatticeGridInner<TData = unknown>({
                 pointerEvents: "none",
               }}
             >
-              {slots.rowSelectionIndicator?.(row, ri)}
+              {slots.rowSelectionIndicator?.(row, item.rowIndex)}
             </div>
           )}
         </div>,
@@ -1486,6 +1766,7 @@ function LatticeGridInner<TData = unknown>({
             <HeaderCell
               key={`ph-span-${col.id}`}
               column={col}
+              {...headerKeyboardProps(col)}
               isFirst={i === 0}
               isLast={i === cols.length - 1}
               style={{
@@ -1507,10 +1788,19 @@ function LatticeGridInner<TData = unknown>({
             if (grp) {
               const grpCols = cols.filter((c) => c.groupId === col.groupId);
               const grpWidth = grpCols.reduce((s, c) => s + c.width, 0);
+              const groupLeafIndexes = grpCols
+                .map((leaf) => visibleColIndexById.get(leaf.id))
+                .filter((index): index is number => typeof index === "number")
+                .sort((a, b) => a - b);
               headerCells.push(
                 <GroupHeaderCell
                   key={`pgh-${grp.id}`}
                   group={grp}
+                  {...groupHeaderKeyboardProps(
+                    grp.id,
+                    groupLeafIndexes[0] ?? 0,
+                    groupLeafIndexes[groupLeafIndexes.length - 1] ?? 0,
+                  )}
                   left={colLefts[i] ?? 0}
                   width={grpWidth}
                   height={groupHeaderHeight}
@@ -1523,6 +1813,7 @@ function LatticeGridInner<TData = unknown>({
             <HeaderCell
               key={`ph-leaf-${col.id}`}
               column={col}
+              {...headerKeyboardProps(col)}
               isFirst={i === 0 || cols[i - 1]?.groupId !== col.groupId}
               isLast={
                 i === cols.length - 1 || cols[i + 1]?.groupId !== col.groupId
@@ -1583,6 +1874,7 @@ function LatticeGridInner<TData = unknown>({
           <HeaderCell
             key={`ph-${col.id}`}
             column={col}
+            {...headerKeyboardProps(col)}
             isFirst={i === 0}
             isLast={i === cols.length - 1}
             style={{
@@ -1602,6 +1894,7 @@ function LatticeGridInner<TData = unknown>({
           <HeaderCell
             key={`ph-frozen-${frozenCol.id}`}
             column={frozenCol}
+            {...headerKeyboardProps(frozenCol)}
             style={{
               position: "absolute",
               left: frozenSlotLeft,
@@ -1687,7 +1980,7 @@ function LatticeGridInner<TData = unknown>({
     <span
       style={{ fontSize: 12, color: "var(--vg-text-dim)", fontWeight: 500 }}
     >
-      {sortedData.length.toLocaleString()} {texts.rows}
+      {visibleRows.length.toLocaleString()} {texts.rows}
       {selectedRowKeys.size > 0 && (
         <span
           style={{ marginLeft: 8, color: "var(--vg-accent)", fontWeight: 600 }}
@@ -1715,13 +2008,13 @@ function LatticeGridInner<TData = unknown>({
 
   const footerProps = {
     startRow: vRows.startIndex + 1,
-    endRow: Math.min(vRows.endIndex + 1, sortedData.length),
-    totalRows: sortedData.length,
+    endRow: Math.min(vRows.endIndex + 1, visibleRows.length),
+    totalRows: visibleRows.length,
     visibleCols: visibleColumns.length,
     totalCols: orderedColumns.length,
   };
 
-  const spacerHeight = totalHeaderHeight + sortedData.length * rowHeight;
+  const spacerHeight = totalHeaderHeight + visibleRows.length * rowHeight;
 
   // ═══════════════════════════════════════════════════════════════════════════
   //  JSX
@@ -1730,9 +2023,10 @@ function LatticeGridInner<TData = unknown>({
   return (
     <GridContextProvider value={contextValue}>
       <div
+        ref={gridRootRef}
         role="grid"
         aria-label={ariaLabel}
-        aria-rowcount={sortedData.length}
+        aria-rowcount={visibleRows.length}
         aria-colcount={visibleColumns.length}
         onKeyDown={keyboard.handleKeyDown}
         className={
@@ -1801,7 +2095,7 @@ function LatticeGridInner<TData = unknown>({
           ref={bodyWrapRef}
           style={{ position: "relative", flex: 1, overflow: "hidden" }}
         >
-          {sortedData.length === 0 ? (
+          {visibleRows.length === 0 ? (
             <EmptyState height={bodyWrapH} slot={slots.emptyState} />
           ) : (
             <>
@@ -1899,7 +2193,7 @@ function LatticeGridInner<TData = unknown>({
                         left: pinnedLeftWidth,
                         marginLeft: pinnedLeftWidth + frozenColOffset,
                         width: frozenWidth,
-                        height: sortedData.length * rowHeight,
+                        height: visibleRows.length * rowHeight,
                         zIndex: 6,
                         // Initial state — handleScroll + useLayoutEffect keep
                         // this in sync after every scroll / React commit.
@@ -2041,8 +2335,32 @@ function LatticeGridInner<TData = unknown>({
                     { length: vRows.endIndex - vRows.startIndex + 1 },
                     (_, i) => {
                       const ri = vRows.startIndex + i;
-                      const row = sortedData[ri];
-                      if (!row) return null;
+                      const item = visibleRows[ri];
+                      if (!item) return null;
+                      if (item.type === "group") {
+                        return (
+                          <div
+                            key={item.id}
+                            style={{
+                              height: rowHeight,
+                              display: "flex",
+                              alignItems: "center",
+                              padding: `0 10px 0 ${10 + item.depth * 18}px`,
+                              fontSize: "var(--vg-font-size)",
+                              fontWeight: 700,
+                              color: "var(--vg-text)",
+                              borderBottom: "1px solid var(--vg-border)",
+                              boxSizing: "border-box",
+                              overflow: "hidden",
+                              whiteSpace: "nowrap",
+                              background: "var(--vg-bg-row-alt)",
+                            }}
+                          >
+                            {String(item.groupingValue)} ({item.leafRowCount})
+                          </div>
+                        );
+                      }
+                      const row = item.row;
                       const raw = draggingCol.accessor
                         ? draggingCol.accessor(row)
                         : (row as Record<string, unknown>)[
@@ -2066,7 +2384,7 @@ function LatticeGridInner<TData = unknown>({
                             boxSizing: "border-box",
                             overflow: "hidden",
                             whiteSpace: "nowrap",
-                            background: rowBg(row, ri),
+                            background: rowBg(row, item.rowIndex),
                           }}
                         >
                           {content}
